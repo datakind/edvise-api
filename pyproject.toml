@@ -31,7 +31,7 @@ dependencies = [
     "mlflow~=2.22",
     "cachetools",
     "types-cachetools",
-    "edvise @ git+https://github.com/datakind/edvise.git@8886bc1fc72a4bd9a48ba7f4180bf2a0cfae042b",
+    "edvise @ git+https://github.com/datakind/edvise.git@bc07b927377af93e8adc11d847c086a14b7822e4",
 ]
 
 [project.urls]
