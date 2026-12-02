@@ -63,7 +63,7 @@ def _require_institution(inst_id: str) -> InstTable:
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Institution duplicates found.",
         )
-    return query_result[0][0]
+    return cast(InstTable, query_result[0][0])
 
 
 def _volume_catalog_name() -> str:
@@ -83,9 +83,12 @@ def _heatmap_workspace_client() -> WorkspaceClient:
     from edvise.heatmap.inputs import build_workspace_client
 
     try:
-        return build_workspace_client(
-            host=str(databricks_vars["DATABRICKS_HOST_URL"]),
-            google_service_account=str(gcs_vars["GCP_SERVICE_ACCOUNT_EMAIL"]),
+        return cast(
+            WorkspaceClient,
+            build_workspace_client(
+                host=str(databricks_vars["DATABRICKS_HOST_URL"]),
+                google_service_account=str(gcs_vars["GCP_SERVICE_ACCOUNT_EMAIL"]),
+            ),
         )
     except Exception as exc:
         LOGGER.exception("Failed to create Databricks WorkspaceClient for heat map")
@@ -121,13 +124,13 @@ def _project_schema_type_for_institution(institution: InstTable) -> str:
 def _compute_frequency_by_rank(df: Any, **kwargs: Any) -> dict[str, Any]:
     from edvise.heatmap.compute import compute_frequency_by_rank
 
-    return compute_frequency_by_rank(df, **kwargs)
+    return cast(dict[str, Any], compute_frequency_by_rank(df, **kwargs))
 
 
 def _compute_feature_summary(df: Any, **kwargs: Any) -> dict[str, Any]:
     from edvise.heatmap.compute import compute_feature_summary
 
-    return compute_feature_summary(df, **kwargs)
+    return cast(dict[str, Any], compute_feature_summary(df, **kwargs))
 
 
 def _read_classification_threshold(
@@ -140,12 +143,14 @@ def _read_classification_threshold(
 ) -> float:
     from edvise.heatmap.inputs import read_classification_threshold_from_silver_volume
 
-    return read_classification_threshold_from_silver_volume(
-        workspace,
-        catalog=catalog,
-        institution_name=institution_name,
-        model_run_id=model_run_id,
-        schema_type=schema_type,
+    return float(
+        read_classification_threshold_from_silver_volume(
+            workspace,
+            catalog=catalog,
+            institution_name=institution_name,
+            model_run_id=model_run_id,
+            schema_type=schema_type,
+        )
     )
 
 
