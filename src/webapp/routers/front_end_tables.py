@@ -13,12 +13,17 @@ import pathlib
 
 from ..utilities import (
     has_access_to_inst_or_err,
+    has_at_most_one_school_type,
     BaseUser,
     str_to_uuid,
     get_current_active_user,
     databricksify_inst_name,
     uc_model_name,
 )
+
+DEFAULT_MIN_SCORE = 0.0
+DEFAULT_MAX_SCORE = 1.0
+DEFAULT_TOP_N = 10
 
 from ..database import (
     get_session,
@@ -40,6 +45,160 @@ router = APIRouter(
 )
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _require_institution(inst_id: str) -> InstTable:
+    query_result = (
+        local_session.get()
+        .execute(select(InstTable).where(InstTable.id == str_to_uuid(inst_id)))
+        .all()
+    )
+    if not query_result or len(query_result) == 0:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Institution not found.",
+        )
+    if len(query_result) > 1:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Institution duplicates found.",
+        )
+    return query_result[0][0]
+
+
+def _volume_catalog_name() -> str:
+    env = str(env_vars["ENV"]).strip().upper()
+    if env in ENV_TO_VOLUME_SCHEMA:
+        return ENV_TO_VOLUME_SCHEMA[env]
+    catalog = str(env_vars.get("CATALOG_NAME") or "").strip()
+    if catalog:
+        return catalog
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail=f"Volume catalog is not configured for ENV={env_vars.get('ENV')!r}.",
+    )
+
+
+def _heatmap_workspace_client() -> WorkspaceClient:
+    from edvise.heatmap.inputs import build_workspace_client
+
+    try:
+        return build_workspace_client(
+            host=str(databricks_vars["DATABRICKS_HOST_URL"]),
+            google_service_account=str(gcs_vars["GCP_SERVICE_ACCOUNT_EMAIL"]),
+        )
+    except Exception as exc:
+        LOGGER.exception("Failed to create Databricks WorkspaceClient for heat map")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Databricks workspace client initialization failed: {exc}",
+        ) from exc
+
+
+def _project_schema_type_for_institution(institution: InstTable) -> str:
+    if not has_at_most_one_school_type(
+        institution.pdp_id,
+        institution.edvise_id,
+        institution.legacy_id,
+        getattr(institution, "genai_id", None),
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Institution configuration error: multiple school types set.",
+        )
+    if institution.pdp_id:
+        return "pdp"
+    if institution.edvise_id or getattr(institution, "genai_id", None):
+        return "edvise"
+    if institution.legacy_id:
+        return "legacy"
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Institution schema type could not be resolved.",
+    )
+
+
+def _compute_frequency_by_rank(df: Any, **kwargs: Any) -> dict[str, Any]:
+    from edvise.heatmap.compute import compute_frequency_by_rank
+
+    return compute_frequency_by_rank(df, **kwargs)
+
+
+def _compute_feature_summary(df: Any, **kwargs: Any) -> dict[str, Any]:
+    from edvise.heatmap.compute import compute_feature_summary
+
+    return compute_feature_summary(df, **kwargs)
+
+
+def _read_classification_threshold(
+    workspace: WorkspaceClient,
+    *,
+    catalog: str,
+    institution_name: str,
+    model_run_id: str,
+    schema_type: str,
+) -> float:
+    from edvise.heatmap.inputs import read_classification_threshold_from_silver_volume
+
+    return read_classification_threshold_from_silver_volume(
+        workspace,
+        catalog=catalog,
+        institution_name=institution_name,
+        model_run_id=model_run_id,
+        schema_type=schema_type,
+    )
+
+
+def _load_inference_output_for_run(institution: InstTable, job_run_id: str) -> Any:
+    from edvise.heatmap.inputs import read_inference_output_csv
+
+    workspace = _heatmap_workspace_client()
+    catalog = _volume_catalog_name()
+    try:
+        return read_inference_output_csv(
+            workspace,
+            catalog=catalog,
+            institution_name=institution.name,
+            job_run_id=job_run_id,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        LOGGER.exception(
+            "Failed reading inference_output.csv for inst=%s run=%s",
+            institution.name,
+            job_run_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to read inference_output.csv: {exc}",
+        ) from exc
+
+
+def _require_job_for_run(job_run_id: str) -> JobTable:
+    try:
+        run_id = int(str(job_run_id).strip())
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid job_run_id: {job_run_id!r}",
+        ) from exc
+
+    job = local_session.get().get(JobTable, run_id)
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Job run '{job_run_id}' not found.",
+        )
+    return job
 
 
 ## FE Inference Tables
@@ -244,6 +403,154 @@ def get_inference_feature_importance(
     except ValueError as ve:
         # Return a 400 error with the specific message from ValueError
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+
+
+@router.get("/{inst_id}/inference/feature-heatmap/{job_run_id}")
+def get_inference_feature_heatmap(
+    inst_id: str,
+    job_run_id: str,
+    current_user: Annotated[BaseUser, Depends(get_current_active_user)],
+    sql_session: Annotated[Session, Depends(get_session)],
+    min_score: float = Query(
+        DEFAULT_MIN_SCORE,
+        ge=0.0,
+        le=1.0,
+        description="Inclusive minimum support score (default 0).",
+    ),
+    max_score: float = Query(
+        DEFAULT_MAX_SCORE,
+        ge=0.0,
+        le=1.0,
+        description="Inclusive maximum support score (default 1).",
+    ),
+    top_n: int = Query(
+        DEFAULT_TOP_N,
+        description="Number of top indicators to return (3, 5, or 10).",
+    ),
+) -> Any:
+    """Return indicator × rank frequency counts from inference_output.csv."""
+    has_access_to_inst_or_err(inst_id, current_user)
+    local_session.set(sql_session)
+    institution = _require_institution(inst_id)
+    df = _load_inference_output_for_run(institution, job_run_id)
+    try:
+        payload = _compute_frequency_by_rank(
+            df,
+            min_score=min_score,
+            max_score=max_score,
+            top_n=top_n,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    payload["job_run_id"] = str(job_run_id)
+    return payload
+
+
+@router.get("/{inst_id}/inference/feature-heatmap-summary/{job_run_id}")
+def get_inference_feature_heatmap_summary(
+    inst_id: str,
+    job_run_id: str,
+    current_user: Annotated[BaseUser, Depends(get_current_active_user)],
+    sql_session: Annotated[Session, Depends(get_session)],
+    min_score: float = Query(
+        DEFAULT_MIN_SCORE,
+        ge=0.0,
+        le=1.0,
+        description="Inclusive minimum support score (default 0).",
+    ),
+    max_score: float = Query(
+        DEFAULT_MAX_SCORE,
+        ge=0.0,
+        le=1.0,
+        description="Inclusive maximum support score (default 1).",
+    ),
+    top_n: int = Query(
+        DEFAULT_TOP_N,
+        description="Number of top indicators to return (3, 5, or 10).",
+    ),
+) -> Any:
+    """Return mean/mode value and importance summary stats for top indicators."""
+    has_access_to_inst_or_err(inst_id, current_user)
+    local_session.set(sql_session)
+    institution = _require_institution(inst_id)
+    df = _load_inference_output_for_run(institution, job_run_id)
+    try:
+        payload = _compute_feature_summary(
+            df,
+            min_score=min_score,
+            max_score=max_score,
+            top_n=top_n,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    payload["job_run_id"] = str(job_run_id)
+    return payload
+
+
+@router.get("/{inst_id}/inference/classification-threshold/{job_run_id}")
+def get_inference_classification_threshold(
+    inst_id: str,
+    job_run_id: str,
+    current_user: Annotated[BaseUser, Depends(get_current_active_user)],
+    sql_session: Annotated[Session, Depends(get_session)],
+) -> Any:
+    """
+    Return ``classification_threshold`` from the training config on silver volume
+    for the model run linked to this inference job.
+    """
+    has_access_to_inst_or_err(inst_id, current_user)
+    local_session.set(sql_session)
+    institution = _require_institution(inst_id)
+    job = _require_job_for_run(job_run_id)
+    if not job.model_run_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Job run '{job_run_id}' has no model_run_id.",
+        )
+
+    schema_type = _project_schema_type_for_institution(institution)
+    workspace = _heatmap_workspace_client()
+    catalog = _volume_catalog_name()
+    try:
+        threshold = _read_classification_threshold(
+            workspace,
+            catalog=catalog,
+            institution_name=institution.name,
+            model_run_id=str(job.model_run_id),
+            schema_type=schema_type,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        LOGGER.exception(
+            "Failed reading classification_threshold for inst=%s job=%s",
+            institution.name,
+            job_run_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to read classification_threshold: {exc}",
+        ) from exc
+
+    return {
+        "job_run_id": str(job_run_id),
+        "model_run_id": str(job.model_run_id),
+        "classification_threshold": threshold,
+    }
 
 
 ## FE Training Tables
