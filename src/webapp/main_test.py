@@ -196,6 +196,27 @@ def test_set_datakinders(client: TestClient) -> None:
     assert response.json() == ["new_dk@example.com"]
 
 
+def test_set_datakinders_skips_users_with_inst(
+    client: TestClient, session: sqlalchemy.orm.Session
+) -> None:
+    """Test POST /datakinders does not promote users who belong to an institution."""
+    response = client.post(
+        "/datakinders", json=["johnsmith@example.com", "new_dk@example.com"]
+    )
+    assert response.status_code == 200
+    assert response.json() == ["new_dk@example.com"]
+    for email, expected_access in [
+        ("johnsmith@example.com", "VIEWER"),
+        ("new_dk@example.com", "DATAKINDER"),
+    ]:
+        access_type = session.execute(
+            sqlalchemy.select(AccountTable.access_type).where(
+                AccountTable.email == email
+            )
+        ).scalar_one()
+        assert access_type == expected_access
+
+
 def test_check_self_datakinder(client: TestClient) -> None:
     """Test GET /check_self."""
     response = client.get("/check-self")

@@ -9,7 +9,7 @@ from fastapi import FastAPI, Depends, HTTPException, status, Security
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy.future import select
-from sqlalchemy import update
+from sqlalchemy import and_, update
 from .routers import models, users, data, institutions, front_end_tables
 from .database import (
     setup_db,
@@ -171,18 +171,27 @@ async def set_datakinders(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Only Datakinders can set other Datakinders",
         )
-    # TODO xxx check the user doesn't have an inst first
+    # Datakinders have cross-institution access, so a user tied to an institution
+    # is never promoted; only accounts without an inst are updated and returned.
     local_session.set(sql_session)
     local_session.get().execute(
         update(AccountTable)
-        .where(AccountTable.email.in_(emails))
+        .where(
+            and_(
+                AccountTable.email.in_(emails),
+                AccountTable.inst_id == None,
+            )
+        )
         .values(access_type="DATAKINDER")
     )
     query_result = (
         local_session.get()
         .execute(
             select(AccountTable).where(
-                AccountTable.email.in_(emails),
+                and_(
+                    AccountTable.email.in_(emails),
+                    AccountTable.inst_id == None,
+                )
             )
         )
         .all()
