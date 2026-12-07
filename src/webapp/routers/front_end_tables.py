@@ -98,7 +98,10 @@ def _heatmap_workspace_client() -> WorkspaceClient:
         ) from exc
 
 
-def _project_schema_type_for_institution(institution: InstTable) -> str:
+def _require_project_schema_type(institution: InstTable) -> str:
+    """HTTP wrapper around ``data._project_schema_type_for_institution``."""
+    from .data import _project_schema_type_for_institution as resolve_schema_type
+
     if not has_at_most_one_school_type(
         institution.pdp_id,
         institution.edvise_id,
@@ -109,16 +112,13 @@ def _project_schema_type_for_institution(institution: InstTable) -> str:
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Institution configuration error: multiple school types set.",
         )
-    if institution.pdp_id:
-        return "pdp"
-    if institution.edvise_id or getattr(institution, "genai_id", None):
-        return "edvise"
-    if institution.legacy_id:
-        return "legacy"
-    raise HTTPException(
-        status_code=status.HTTP_400_BAD_REQUEST,
-        detail="Institution schema type could not be resolved.",
-    )
+    schema_type = resolve_schema_type(institution)
+    if schema_type is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Institution schema type could not be resolved.",
+        )
+    return schema_type
 
 
 def _compute_frequency_by_rank(df: Any, **kwargs: Any) -> dict[str, Any]:
@@ -221,27 +221,13 @@ def get_inference_top_features(
     # raise error at this level instead bc otherwise it's getting wrapped as a 200
     has_access_to_inst_or_err(inst_id, current_user)
     local_session.set(sql_session)
-    query_result = (
-        local_session.get()
-        .execute(select(InstTable).where(InstTable.id == str_to_uuid(inst_id)))
-        .all()
-    )
-    if not query_result or len(query_result) == 0:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Institution not found.",
-        )
-    if len(query_result) > 1:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Institution duplicates found.",
-        )
+    institution = _require_institution(inst_id)
 
     try:
         dbc = DatabricksControl()
         rows = dbc.fetch_table_data(
             catalog_name=env_vars["CATALOG_NAME"],  # type: ignore
-            inst_name=f"{query_result[0][0].name}",
+            inst_name=f"{institution.name}",
             table_name=f"inference_{job_run_id}_features_with_most_impact",
             warehouse_id=env_vars["SQL_WAREHOUSE_ID"],  # type: ignore
         )
@@ -268,27 +254,13 @@ def get_inference_feature_boxstats(
     # raise error at this level instead bc otherwise it's getting wrapped as a 200
     has_access_to_inst_or_err(inst_id, current_user)
     local_session.set(sql_session)
-    query_result = (
-        local_session.get()
-        .execute(select(InstTable).where(InstTable.id == str_to_uuid(inst_id)))
-        .all()
-    )
-    if not query_result or len(query_result) == 0:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Institution not found.",
-        )
-    if len(query_result) > 1:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Institution duplicates found.",
-        )
+    institution = _require_institution(inst_id)
 
     try:
         dbc = DatabricksControl()
         rows = dbc.fetch_table_data(
             catalog_name=env_vars["CATALOG_NAME"],  # type: ignore
-            inst_name=f"{query_result[0][0].name}",
+            inst_name=f"{institution.name}",
             table_name=f"inference_{job_run_id}_box_plot_table",
             warehouse_id=env_vars["SQL_WAREHOUSE_ID"],  # type: ignore
         )
@@ -337,27 +309,13 @@ def get_inference_support_overview(
     # raise error at this level instead bc otherwise it's getting wrapped as a 200
     has_access_to_inst_or_err(inst_id, current_user)
     local_session.set(sql_session)
-    query_result = (
-        local_session.get()
-        .execute(select(InstTable).where(InstTable.id == str_to_uuid(inst_id)))
-        .all()
-    )
-    if not query_result or len(query_result) == 0:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Institution not found.",
-        )
-    if len(query_result) > 1:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Institution duplicates found.",
-        )
+    institution = _require_institution(inst_id)
 
     try:
         dbc = DatabricksControl()
         rows = dbc.fetch_table_data(
             catalog_name=env_vars["CATALOG_NAME"],  # type: ignore
-            inst_name=f"{query_result[0][0].name}",
+            inst_name=f"{institution.name}",
             table_name=f"inference_{job_run_id}_support_overview",
             warehouse_id=env_vars["SQL_WAREHOUSE_ID"],  # type: ignore
         )
@@ -379,27 +337,13 @@ def get_inference_feature_importance(
     # raise error at this level instead bc otherwise it's getting wrapped as a 200
     has_access_to_inst_or_err(inst_id, current_user)
     local_session.set(sql_session)
-    query_result = (
-        local_session.get()
-        .execute(select(InstTable).where(InstTable.id == str_to_uuid(inst_id)))
-        .all()
-    )
-    if not query_result or len(query_result) == 0:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Institution not found.",
-        )
-    if len(query_result) > 1:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Institution duplicates found.",
-        )
+    institution = _require_institution(inst_id)
 
     try:
         dbc = DatabricksControl()
         rows = dbc.fetch_table_data(
             catalog_name=env_vars["CATALOG_NAME"],  # type: ignore
-            inst_name=f"{query_result[0][0].name}",
+            inst_name=f"{institution.name}",
             table_name=f"inference_{job_run_id}_shap_feature_importance",
             warehouse_id=env_vars["SQL_WAREHOUSE_ID"],  # type: ignore
         )
@@ -519,7 +463,7 @@ def get_inference_classification_threshold(
             detail=f"Job run '{job_run_id}' has no model_run_id.",
         )
 
-    schema_type = _project_schema_type_for_institution(institution)
+    schema_type = _require_project_schema_type(institution)
     workspace = _heatmap_workspace_client()
     catalog = _volume_catalog_name()
     try:
@@ -572,27 +516,13 @@ def get_training_feature_importance(
     # raise error at this level instead bc otherwise it's getting wrapped as a 200
     has_access_to_inst_or_err(inst_id, current_user)
     local_session.set(sql_session)
-    query_result = (
-        local_session.get()
-        .execute(select(InstTable).where(InstTable.id == str_to_uuid(inst_id)))
-        .all()
-    )
-    if not query_result or len(query_result) == 0:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Institution not found.",
-        )
-    if len(query_result) > 1:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Institution duplicates found.",
-        )
+    institution = _require_institution(inst_id)
 
     try:
         dbc = DatabricksControl()
         rows = dbc.fetch_table_data(
             catalog_name=env_vars["CATALOG_NAME"],  # type: ignore
-            inst_name=f"{query_result[0][0].name}",
+            inst_name=f"{institution.name}",
             table_name=f"training_{model_run_id}_shap_feature_importance",
             warehouse_id=env_vars["SQL_WAREHOUSE_ID"],  # type: ignore
         )
@@ -614,27 +544,13 @@ def get_training_confusion_matrix(
     # raise error at this level instead bc otherwise it's getting wrapped as a 200
     has_access_to_inst_or_err(inst_id, current_user)
     local_session.set(sql_session)
-    query_result = (
-        local_session.get()
-        .execute(select(InstTable).where(InstTable.id == str_to_uuid(inst_id)))
-        .all()
-    )
-    if not query_result or len(query_result) == 0:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Institution not found.",
-        )
-    if len(query_result) > 1:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Institution duplicates found.",
-        )
+    institution = _require_institution(inst_id)
 
     try:
         dbc = DatabricksControl()
         rows = dbc.fetch_table_data(
             catalog_name=env_vars["CATALOG_NAME"],  # type: ignore
-            inst_name=f"{query_result[0][0].name}",
+            inst_name=f"{institution.name}",
             table_name=f"training_{model_run_id}_confusion_matrix",
             warehouse_id=env_vars["SQL_WAREHOUSE_ID"],  # type: ignore
         )
@@ -656,27 +572,13 @@ def get_training_roc_curve(
     # raise error at this level instead bc otherwise it's getting wrapped as a 200
     has_access_to_inst_or_err(inst_id, current_user)
     local_session.set(sql_session)
-    query_result = (
-        local_session.get()
-        .execute(select(InstTable).where(InstTable.id == str_to_uuid(inst_id)))
-        .all()
-    )
-    if not query_result or len(query_result) == 0:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Institution not found.",
-        )
-    if len(query_result) > 1:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Institution duplicates found.",
-        )
+    institution = _require_institution(inst_id)
 
     try:
         dbc = DatabricksControl()
         rows = dbc.fetch_table_data(
             catalog_name=env_vars["CATALOG_NAME"],  # type: ignore
-            inst_name=f"{query_result[0][0].name}",
+            inst_name=f"{institution.name}",
             table_name=f"training_{model_run_id}_roc_curve",
             warehouse_id=env_vars["SQL_WAREHOUSE_ID"],  # type: ignore
         )
@@ -698,27 +600,13 @@ def get_training_support_overview(
     # raise error at this level instead bc otherwise it's getting wrapped as a 200
     has_access_to_inst_or_err(inst_id, current_user)
     local_session.set(sql_session)
-    query_result = (
-        local_session.get()
-        .execute(select(InstTable).where(InstTable.id == str_to_uuid(inst_id)))
-        .all()
-    )
-    if not query_result or len(query_result) == 0:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Institution not found.",
-        )
-    if len(query_result) > 1:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Institution duplicates found.",
-        )
+    institution = _require_institution(inst_id)
 
     try:
         dbc = DatabricksControl()
         rows = dbc.fetch_table_data(
             catalog_name=env_vars["CATALOG_NAME"],  # type: ignore
-            inst_name=f"{query_result[0][0].name}",
+            inst_name=f"{institution.name}",
             table_name=f"training_{model_run_id}_support_overview",
             warehouse_id=env_vars["SQL_WAREHOUSE_ID"],  # type: ignore
         )
@@ -739,20 +627,7 @@ def get_model_cards(
     has_access_to_inst_or_err(inst_id, current_user)
     local_session.set(sql_session)
     session = local_session.get()
-    query_result = session.execute(
-        select(InstTable).where(InstTable.id == str_to_uuid(inst_id))
-    ).all()
-
-    if not query_result or len(query_result) == 0:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Institution not found.",
-        )
-    if len(query_result) > 1:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Institution duplicates found.",
-        )
+    institution = _require_institution(inst_id)
 
     job_result = session.scalars(
         select(JobTable)
@@ -795,7 +670,7 @@ def get_model_cards(
             )
         env_schema = ENV_TO_VOLUME_SCHEMA[env]
 
-        volume_path = f"/Volumes/{env_schema}/{databricksify_inst_name(query_result[0][0].name)}_gold/gold_volume/model_cards/{run_id}/model-card-{model_name}.pdf"
+        volume_path = f"/Volumes/{env_schema}/{databricksify_inst_name(institution.name)}_gold/gold_volume/model_cards/{run_id}/model-card-{model_name}.pdf"
         LOGGER.info(f"Attempting to download from {volume_path}")
         response = w.files.download(volume_path)
         stream = cast(IO[bytes], response.contents)
