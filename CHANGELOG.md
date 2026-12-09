@@ -1,3 +1,7 @@
+## 1.10.0 (2026-12-09)
+- feat: persist inference job parameters on the job row (#316)
+- chore: add software engineering team to CODEOWNERS for code reviews (#318)
+
 ## 1.9.0 (2026-10-26)
 - feat: pass the webapp batch id into PDP inference (#313)
 
