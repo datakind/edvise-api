@@ -63,6 +63,7 @@ from edvise.student_selection.filter_inference import exclude_training_cohort_st
 from edvise.student_selection.select_students_attributes import (
     select_students_by_attributes,
 )
+from edvise.utils.data_cleaning import drop_course_rows_missing_identifiers
 
 # Set the logging
 logging.basicConfig(format="%(asctime)s [%(levelname)s]: %(message)s")
@@ -463,6 +464,7 @@ class EligibleInferenceTermsResponse(BaseModel):
 
 
 _ACADEMIC_TERM_ORDER = {"FALL": 1, "WINTER": 2, "SPRING": 3, "SUMMER": 4}
+_COURSE_IDENTIFIER_COLUMNS = ("course_prefix", "course_number")
 _STUDENT_ID_COLUMNS = ("student_id", "study_id", "learner_id")
 _EDA_BATCH_READ_SUFFIX = (
     "Files must be uploaded and validated before they can be used for EDA."
@@ -639,6 +641,16 @@ def resolve_eligible_inference_terms(
             + ".",
             batch_name,
         )
+    missing_identifier_columns = sorted(
+        set(_COURSE_IDENTIFIER_COLUMNS) - set(courses.columns)
+    )
+    if missing_identifier_columns:
+        return _invalid_eligible_terms(
+            "Course file is missing course identifier columns: "
+            + ", ".join(missing_identifier_columns)
+            + ".",
+            batch_name,
+        )
 
     student_id_column = _shared_student_id_column(
         students, courses, config.get("student_id_col")
@@ -665,6 +677,9 @@ def resolve_eligible_inference_terms(
     )
     normalized_course_ids = _normalize_identifier_series(courses[student_id_column])
     eligible_courses = courses[normalized_course_ids.isin(eligible_student_ids)].copy()
+    # This listing reads the stored course file directly. The edvise converter
+    # applies the same helper before schema validation, but that does not run here.
+    eligible_courses = drop_course_rows_missing_identifiers(eligible_courses)
     eligible_courses = eligible_courses[
         eligible_courses["academic_term"].notna()
         & eligible_courses["academic_year"].notna()
