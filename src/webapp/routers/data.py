@@ -63,6 +63,7 @@ from edvise.student_selection.filter_inference import exclude_training_cohort_st
 from edvise.student_selection.select_students_attributes import (
     select_students_by_attributes,
 )
+from edvise.utils.data_cleaning import drop_course_rows_missing_identifiers
 
 # Set the logging
 logging.basicConfig(format="%(asctime)s [%(levelname)s]: %(message)s")
@@ -464,6 +465,10 @@ class EligibleInferenceTermsResponse(BaseModel):
 
 _ACADEMIC_TERM_ORDER = {"FALL": 1, "WINTER": 2, "SPRING": 3, "SUMMER": 4}
 _STUDENT_ID_COLUMNS = ("student_id", "study_id", "learner_id")
+_REQUIRED_COURSE_COLUMN_GROUPS = (
+    ("academic term", frozenset({"academic_term", "academic_year"})),
+    ("course identifier", frozenset({"course_prefix", "course_number"})),
+)
 _EDA_BATCH_READ_SUFFIX = (
     "Files must be uploaded and validated before they can be used for EDA."
 )
@@ -630,15 +635,14 @@ def resolve_eligible_inference_terms(
     batch_name: str | None = None,
 ) -> EligibleInferenceTermsResponse:
     """Return newest-first academic terms containing eligible students."""
-    required_course_columns = {"academic_term", "academic_year"}
-    missing_course_columns = sorted(required_course_columns - set(courses.columns))
-    if missing_course_columns:
-        return _invalid_eligible_terms(
-            "Course file is missing academic term columns: "
-            + ", ".join(missing_course_columns)
-            + ".",
-            batch_name,
-        )
+    course_columns = set(courses.columns)
+    for label, required in _REQUIRED_COURSE_COLUMN_GROUPS:
+        missing = sorted(required - course_columns)
+        if missing:
+            return _invalid_eligible_terms(
+                f"Course file is missing {label} columns: {', '.join(missing)}.",
+                batch_name,
+            )
 
     student_id_column = _shared_student_id_column(
         students, courses, config.get("student_id_col")
@@ -663,39 +667,38 @@ def resolve_eligible_inference_terms(
         .dropna()
         .unique()
     )
-    normalized_course_ids = _normalize_identifier_series(courses[student_id_column])
-    eligible_courses = courses[normalized_course_ids.isin(eligible_student_ids)].copy()
-    eligible_courses = eligible_courses[
-        eligible_courses["academic_term"].notna()
-        & eligible_courses["academic_year"].notna()
-    ].copy()
-    eligible_courses["_academic_term_label"] = (
-        eligible_courses["academic_term"].astype(str).str.strip().str.lower()
+    course_ids = _normalize_identifier_series(courses[student_id_column])
+    has_term = courses["academic_term"].notna() & courses["academic_year"].notna()
+    # Stored files are read directly. The converter applies this helper before
+    # schema validation, and that path does not run here.
+    usable = drop_course_rows_missing_identifiers(
+        courses.loc[course_ids.isin(eligible_student_ids) & has_term]
     )
-    eligible_courses["_academic_year_label"] = (
-        eligible_courses["academic_year"].astype(str).str.strip().str.lower()
-    )
-    eligible_courses = eligible_courses[
-        (eligible_courses["_academic_term_label"] != "")
-        & (eligible_courses["_academic_year_label"] != "")
-    ]
-
-    terms: list[EligibleInferenceTerm] = []
-    for (academic_year, academic_term), rows in eligible_courses.groupby(
-        ["_academic_year_label", "_academic_term_label"]
-    ):
-        valid_student_count = int(
-            _normalize_identifier_series(rows[student_id_column])
-            .replace("", pd.NA)
-            .nunique(dropna=True)
+    term_label = usable["academic_term"].astype(str).str.strip().str.lower()
+    year_label = usable["academic_year"].astype(str).str.strip().str.lower()
+    labeled = term_label.ne("") & year_label.ne("")
+    student_ids = _normalize_identifier_series(
+        usable.loc[labeled, student_id_column]
+    ).replace("", pd.NA)
+    counts = (
+        pd.DataFrame(
+            {
+                "academic_year": year_label.loc[labeled],
+                "academic_term": term_label.loc[labeled],
+                "student_id": student_ids,
+            }
         )
-        if valid_student_count:
-            terms.append(
-                EligibleInferenceTerm(
-                    term_label=f"{academic_term} {academic_year}",
-                    valid_student_count=valid_student_count,
-                )
-            )
+        .groupby(["academic_year", "academic_term"], sort=False)["student_id"]
+        .nunique()
+    )
+    terms = [
+        EligibleInferenceTerm(
+            term_label=f"{academic_term} {academic_year}",
+            valid_student_count=int(count),
+        )
+        for (academic_year, academic_term), count in counts.items()
+        if count
+    ]
     terms.sort(
         key=lambda term: (
             _academic_year_sort_value(term.term_label),

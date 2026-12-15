@@ -76,6 +76,8 @@ def test_resolve_eligible_inference_terms_uses_academic_terms_and_excludes_train
             "student_id": ["1", "2", "2", "3"],
             "academic_term": ["FALL", "FALL", "SPRING", "SPRING"],
             "academic_year": ["2024-25", "2024-25", "2024-25", "2024-25"],
+            "course_prefix": ["MATH", "ENG", "ENG", "HIST"],
+            "course_number": ["101", "201", "202", "110"],
         }
     )
     config = {
@@ -109,6 +111,8 @@ def test_resolve_eligible_inference_terms_skips_missing_student_criteria_columns
             "student_id": [1, 2],
             "academic_term": ["FALL", "SPRING"],
             "academic_year": ["2024-25", "2024-25"],
+            "course_prefix": ["MATH", "ENG"],
+            "course_number": ["101", "202"],
         }
     )
 
@@ -142,6 +146,8 @@ def test_resolve_eligible_inference_terms_joins_numeric_identifier_forms():
             "student_id": [1.0, float("nan")],
             "academic_term": ["FALL", "SPRING"],
             "academic_year": ["2024-25", "2024-25"],
+            "course_prefix": ["MATH", "ENG"],
+            "course_number": ["101", "202"],
         }
     )
 
@@ -166,6 +172,8 @@ def test_resolve_eligible_inference_terms_prefers_config_student_id_col():
             "learner_id": ["1", "2"],
             "academic_term": ["FALL", "SPRING"],
             "academic_year": ["2024-25", "2024-25"],
+            "course_prefix": ["MATH", "ENG"],
+            "course_number": ["101", "202"],
         }
     )
 
@@ -203,6 +211,8 @@ def test_resolve_eligible_inference_terms_requires_entry_columns_for_exclusion()
                 "student_id": [1],
                 "academic_term": ["FALL"],
                 "academic_year": ["2024-25"],
+                "course_prefix": ["MATH"],
+                "course_number": ["101"],
             }
         ),
         {"training_cohorts": ["fall 2022-23"]},
@@ -227,6 +237,8 @@ def test_resolve_eligible_inference_terms_invalid_when_exclusion_empties_student
                 "student_id": [1],
                 "academic_term": ["FALL"],
                 "academic_year": ["2024-25"],
+                "course_prefix": ["MATH"],
+                "course_number": ["101"],
             }
         ),
         {"training_cohorts": ["fall 2022-23"]},
@@ -251,6 +263,8 @@ def test_resolve_eligible_inference_terms_strips_cohort_values_before_exclusion(
                 "student_id": [1, 2],
                 "academic_term": ["FALL", "SPRING"],
                 "academic_year": ["2024-25", "2024-25"],
+                "course_prefix": ["MATH", "ENG"],
+                "course_number": ["101", "202"],
             }
         ),
         {"training_cohorts": ["fall 2022-23"]},
@@ -303,6 +317,8 @@ def test_resolve_eligible_inference_terms_supports_entry_columns_and_multi_year_
             "study_id": [1, 2, 2],
             "academic_term": ["FALL", "FALL", "SPRING"],
             "academic_year": ["2023-24", "2024-25", "2024-25"],
+            "course_prefix": ["MATH", "ENG", "ENG"],
+            "course_number": ["101", "201", "202"],
         }
     )
 
@@ -332,6 +348,8 @@ def test_resolve_eligible_inference_terms_supports_edvise_learner_id():
             "learner_id": ["1", "2", "2", "3"],
             "academic_term": ["FALL", "FALL", "SPRING", "SPRING"],
             "academic_year": ["2024-25", "2024-25", "2024-25", "2024-25"],
+            "course_prefix": ["MATH", "ENG", "ENG", "HIST"],
+            "course_number": ["101", "201", "202", "110"],
         }
     )
 
@@ -350,6 +368,130 @@ def test_resolve_eligible_inference_terms_supports_edvise_learner_id():
         {"term_label": "spring 2024-25", "valid_student_count": 1},
         {"term_label": "fall 2024-25", "valid_student_count": 1},
     ]
+
+
+@pytest.mark.parametrize(
+    "dropped_columns",
+    [
+        ["course_prefix"],
+        ["course_number"],
+        ["course_prefix", "course_number"],
+    ],
+)
+def test_resolve_eligible_inference_terms_rejects_course_file_without_identifier_columns(
+    dropped_columns: list[str],
+) -> None:
+    courses = pd.DataFrame(
+        {
+            "student_id": [1],
+            "academic_term": ["FALL"],
+            "academic_year": ["2024-25"],
+            "course_prefix": ["MATH"],
+            "course_number": ["101"],
+        }
+    ).drop(columns=dropped_columns)
+
+    result = resolve_eligible_inference_terms(
+        pd.DataFrame({"student_id": [1]}),
+        courses,
+        {},
+        "batch",
+    )
+
+    assert result.status == "invalid"
+    assert result.terms == []
+    assert result.reason is not None
+    assert "course identifier columns" in result.reason
+    for column in dropped_columns:
+        assert column in result.reason
+    assert "academic term" not in result.reason
+
+
+def test_resolve_eligible_inference_terms_omits_terms_without_usable_course_rows() -> (
+    None
+):
+    students = pd.DataFrame(
+        {
+            "student_id": [1, 2, 3],
+            "enrollment_type": ["FIRST-TIME", "FIRST-TIME", "FIRST-TIME"],
+            "cohort_term": ["FALL", "SPRING", "SPRING"],
+            "cohort": ["2022-23", "2023-24", "2023-24"],
+        }
+    )
+    courses = pd.DataFrame(
+        {
+            "student_id": [1, 2, 2, 3, 3, 3],
+            "academic_term": ["FALL", "FALL", "SPRING", "SPRING", "SUMMER", "WINTER"],
+            "academic_year": ["2024-25"] * 6,
+            "course_prefix": ["MATH", " missing ", "ENG", "ENG", None, "HIST"],
+            "course_number": ["101", "201", " MISSING ", "303", "404", "110"],
+            "grade": ["A", "B", "C", "MISSING", "D", "F"],
+        }
+    )
+
+    result = resolve_eligible_inference_terms(
+        students,
+        courses,
+        {
+            "student_criteria": {"enrollment_type": "FIRST-TIME"},
+            "training_cohorts": ["fall 2022-23"],
+        },
+        "batch",
+    )
+
+    assert result.status == "valid"
+    assert [term.model_dump() for term in result.terms] == [
+        {"term_label": "spring 2024-25", "valid_student_count": 1},
+        {"term_label": "winter 2024-25", "valid_student_count": 1},
+    ]
+
+
+def test_resolve_eligible_inference_terms_invalid_when_no_usable_course_rows() -> None:
+    result = resolve_eligible_inference_terms(
+        pd.DataFrame({"student_id": [1, 2]}),
+        pd.DataFrame(
+            {
+                "student_id": [1, 2],
+                "academic_term": ["FALL", "SPRING"],
+                "academic_year": ["2024-25", "2024-25"],
+                "course_prefix": ["MISSING", "MATH"],
+                "course_number": ["101", None],
+            }
+        ),
+        {},
+        "batch",
+    )
+
+    assert result.status == "invalid"
+    assert result.terms == []
+    assert result.reason == "No academic term has eligible students with course data."
+
+
+def test_resolve_eligible_inference_terms_applies_shared_course_row_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def drop_all(courses: pd.DataFrame) -> pd.DataFrame:
+        return courses.iloc[0:0]
+
+    monkeypatch.setattr(data_router, "drop_course_rows_missing_identifiers", drop_all)
+    result = resolve_eligible_inference_terms(
+        pd.DataFrame({"student_id": [1]}),
+        pd.DataFrame(
+            {
+                "student_id": [1],
+                "academic_term": ["FALL"],
+                "academic_year": ["2024-25"],
+                "course_prefix": ["MATH"],
+                "course_number": ["101"],
+            }
+        ),
+        {},
+        "batch",
+    )
+
+    assert result.status == "invalid"
+    assert result.terms == []
+    assert result.reason == "No academic term has eligible students with course data."
 
 
 def counter_repr(x):
@@ -591,6 +733,8 @@ def test_get_eligible_inference_terms_for_selected_batch(
                 "student_id": [1, 2],
                 "academic_term": ["FALL", "SPRING"],
                 "academic_year": ["2024-25", "2024-25"],
+                "course_prefix": ["MATH", "ENG"],
+                "course_number": ["101", "202"],
             }
         )
 
@@ -731,6 +875,8 @@ def test_get_eligible_inference_terms_reports_no_eligible_students(
                 "student_id": [1],
                 "academic_term": ["FALL"],
                 "academic_year": ["2024-25"],
+                "course_prefix": ["MATH"],
+                "course_number": ["101"],
             }
         )
 
@@ -772,6 +918,8 @@ def test_get_eligible_inference_terms_accepts_display_decimal_model_name(
                 "student_id": [1],
                 "academic_term": ["FALL"],
                 "academic_year": ["2024-25"],
+                "course_prefix": ["MATH"],
+                "course_number": ["101"],
             }
         )
 
